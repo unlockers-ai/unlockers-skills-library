@@ -90,6 +90,44 @@ but their model wrote the findings on their infrastructure.
 
 To judge on site instead, set `JUDGE_URL` and `JUDGE_MODEL`.
 
+### Without Docker (WSL, Linux)
+
+Same command, same settings file, same archives; `client-run-wsl.sh` replaces
+`client-run.sh`:
+
+```bash
+RB_ENV_FILE=~/client-review-bench.env EXPORT_FORBID='clientname|\.internal' ALIAS=coder36 PASSES=3 \
+  evals/review-bench/client-run-wsl.sh <model id on the server>
+```
+
+It needs git, jq, node, npm, python3 and ripgrep (`rg`), not Docker. OpenCode is installed
+by npm, at the version of the Dockerfile, in `~/.cache/review-bench/native` (`NPM_REGISTRY`,
+`CA_CERT` and `NPMRC` apply). `RB_RUNTIME=native` does the same for `bench.sh review opencode`.
+
+On WSL:
+
+- Clone the repository inside WSL (`~/...`), not under `/mnt/c`: git is slow there, and Windows
+  line endings break the scripts (`.gitattributes` asks git for LF).
+- `MODEL_URL` is the address WSL reaches, not `host.docker.internal`. A server on Windows is
+  `localhost` with `networkingMode=mirrored` in `.wslconfig`, else the Windows host's address
+  (`ip route show default`).
+- The proxy that restricts the reviewer connects to the model server directly: a server only
+  reachable through a corporate proxy does not work (same as with Docker).
+
+What the container did and this does instead:
+
+| | Docker | Without Docker |
+|---|---|---|
+| Network | closed; one proxy that reaches the model | the reviewer is *told* to use the same proxy (`HTTP(S)_PROXY`): a command that ignores those variables, such as `curl --noproxy '*'`, gets out |
+| Files | the checkout and the diff | the reviewer runs as you and can read your files; it has its own `HOME` (skills, docs, OpenCode config) and the clone it could find holds no expected finding |
+| Environment | the variables passed with `-e` | `env -i` and a short list: your keys and tokens are not passed; `/mnt/...` is removed from `PATH`, so the Windows programs are out of reach |
+| `egress.log` | everything the container tried | what went through the proxy |
+
+Skills, docs, `agent.sh`, `opencode.json` and the OpenCode version are the same, so the run
+version is the same and runs from both modes can be compared. Say which mode a result comes
+from: the expected findings are public, and this mode does not stop a reviewer from looking
+them up.
+
 ### Check the local judge before trusting it
 
 - **Against the published labels, nothing leaves the site:**

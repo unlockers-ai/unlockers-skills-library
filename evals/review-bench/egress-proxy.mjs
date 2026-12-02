@@ -37,4 +37,9 @@ server.on("connect", (request, client, head) => {
   upstream.on("error", () => client.destroy());
 });
 
-server.listen(Number(process.env.PORT ?? 3128), () => console.log(`allow: ${[...allowed].join(" ")}`));
+// HOST limits who may use the proxy. In a container it stays unset (the isolated network is
+// the limit); on the host (no Docker) it is 127.0.0.1, so that nothing else on the network can.
+const listening = () => console.log(`allow: ${[...allowed].join(" ")}`);
+const port = Number(process.env.PORT ?? 3128);
+if (process.env.HOST) server.listen(port, process.env.HOST, listening);
+else server.listen(port, listening);

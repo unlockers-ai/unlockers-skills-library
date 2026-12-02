@@ -11,11 +11,12 @@
 #   PASSES         times each variant is run (default 1)
 #   PRS            test-set indices (default: the six also run with Sonnet), or "all"
 #   EXPORT_FORBID  regex that must not leave the site: client name, domains
+#   RB_RUNTIME     docker (default), or native: no Docker, see client-run-wsl.sh
 #
 # Running it again resumes: finished pull requests are skipped.
 set -euo pipefail
 
-[ $# -eq 1 ] || { sed -n '3,15p' "$0" | sed 's/^# \{0,1\}//' >&2; exit 2; }
+[ $# -eq 1 ] || { sed -n '3,16p' "$0" | sed 's/^# \{0,1\}//' >&2; exit 2; }
 model="${1#client/}"
 die() { echo "client-run: $*" >&2; exit 1; }
 
@@ -33,11 +34,22 @@ if [ "$prs" != all ]; then
   for i in $prs; do pr_args+=(--pr "$i"); done
 fi
 
-echo "== tools"
-for tool in docker git jq node npm python3; do
+runtime="${RB_RUNTIME:-docker}"
+echo "== tools ($runtime)"
+if [ "$runtime" = native ]; then
+  required="git jq node npm python3 rg"   # rg: ripgrep, which the image used to install
+else
+  required="docker git jq node npm python3"
+fi
+for tool in $required; do
   command -v "$tool" >/dev/null || die "'$tool' is not installed"
 done
-docker info >/dev/null 2>&1 || die "docker is not running"
+if [ "$runtime" = native ]; then
+  case "$here:$home" in /mnt/*|*:/mnt/*) echo "client-run: WARNING: the repository or RB_HOME is on the Windows disk (/mnt/...): git is slow there, and Windows line endings break the scripts. Clone it inside WSL." >&2 ;; esac
+  case "$MODEL_URL" in *host.docker.internal*) die "MODEL_URL names host.docker.internal, which only containers know: use the address WSL reaches the server at" ;; esac
+else
+  docker info >/dev/null 2>&1 || die "docker is not running"
+fi
 
 echo "== model server"
 python3 "$here/check_endpoint.py" --model "$model" || die "fix the server before spending hours on reviews"

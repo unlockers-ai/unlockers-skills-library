@@ -19,6 +19,8 @@
 # the key. ANTHROPIC_API_KEY_FILE names a file holding it (a .env: set
 # ANTHROPIC_API_KEY_VAR to the variable's name). MAX_BUDGET_USD caps each PR. On site, put the settings in a file and
 # name it in RB_ENV_FILE: see client.env.example.
+# RB_RUNTIME=native runs the opencode reviewer on this machine without Docker (WSL, Linux):
+# see client-run-wsl.sh and the README. The default, docker, runs each review in a container.
 set -euo pipefail
 
 if [ -n "${RB_ENV_FILE:-}" ]; then
@@ -34,6 +36,12 @@ rb="$home/ReviewBench"
 rb_commit=86b8fd643e7bbcf41d1cdddd54cc450a420075d1
 runs="$home/runs"   # outside the repository: nothing here belongs in git
 proxy="rb-proxy-$$"  # one per launch, so that runs can go in parallel
+runtime="${RB_RUNTIME:-docker}"
+case "$runtime" in docker | native) ;; *) echo "bench: RB_RUNTIME is 'docker' or 'native'" >&2; exit 1 ;; esac
+corpus="$home/ReviewBench-corpus"   # native: the manifest only, so that no expected finding is on disk
+tools="$home/native/tools"
+# shasum comes with perl; a minimal Linux may have only sha1sum, which prints the same format.
+sha=shasum; command -v shasum >/dev/null || sha=sha1sum
 
 # The key is read here and travels by variable name only: never printed, never on a command line.
 if [ -n "${ANTHROPIC_API_KEY_FILE:-}" ]; then
@@ -41,7 +49,7 @@ if [ -n "${ANTHROPIC_API_KEY_FILE:-}" ]; then
   export ANTHROPIC_API_KEY
 fi
 
-usage() { sed -n '3,23p' "$0" | sed 's/^# \{0,1\}//' >&2; exit 2; }
+usage() { sed -n '3,25p' "$0" | sed 's/^# \{0,1\}//' >&2; exit 2; }
 die() { echo "bench: $*" >&2; exit 1; }
 
 setup_reviewbench() {
@@ -92,6 +100,47 @@ start_proxy() {
   docker network connect rb-internal "$proxy"
 }
 
+# --- without Docker -----------------------------------------------------------------------
+# The expected findings are in golden/: the reviewer runs as the user here, so the clone it
+# can find holds corpus/ only. The full clone stays for the judge.
+setup_corpus() {
+  if [ ! -d "$corpus/.git" ]; then
+    git clone -q --filter=blob:none --sparse https://github.com/review-bench/ReviewBench "$corpus"
+    git -C "$corpus" sparse-checkout set corpus
+  fi
+  [ "$(git -C "$corpus" rev-parse HEAD)" = "$rb_commit" ] || git -C "$corpus" checkout -q "$rb_commit"
+}
+
+# OpenCode at the version the image pins, in a directory of its own.
+install_tools() {
+  local version
+  version="$(sed -n 's/^ARG OPENCODE_VERSION=//p' "$here/Dockerfile")"
+  [ -n "$version" ] || die "no OPENCODE_VERSION in the Dockerfile"
+  if [ "$(cat "$tools/version" 2>/dev/null)" != "$version" ] || [ ! -e "$tools/node_modules/.bin/opencode" ]; then
+    mkdir -p "$tools"
+    echo "bench: installing opencode-ai@$version in $tools" >&2
+    (
+      if [ -n "${NPM_REGISTRY:-}" ]; then export npm_config_registry="$NPM_REGISTRY"; fi
+      if [ -n "${CA_CERT:-}" ]; then export NODE_EXTRA_CA_CERTS="$CA_CERT"; fi
+      npm install --prefix "$tools" --no-audit --no-fund ${NPMRC:+--userconfig "$NPMRC"} "opencode-ai@$version" >/dev/null
+    ) || die "could not install opencode-ai@$version (npm registry? set NPM_REGISTRY)"
+    echo "$version" > "$tools/version"
+  fi
+  [ -x "$tools/node_modules/.bin/opencode" ] || die "opencode is not in $tools/node_modules/.bin"
+}
+
+# The same forward proxy as in the container, on a port of this machine and for this machine only.
+start_native_proxy() {
+  local port n
+  port="$(python3 -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])')"
+  proxy_log="$(mktemp "${TMPDIR:-/tmp}/rb-proxy.XXXXXX")"
+  ALLOW="$1" HOST=127.0.0.1 PORT="$port" node "$here/egress-proxy.mjs" > "$proxy_log" 2>&1 &
+  proxy_pid=$!
+  for n in $(seq 1 50); do grep -q '^allow:' "$proxy_log" && break; sleep 0.1; done
+  grep -q '^allow:' "$proxy_log" || die "the egress proxy did not start: $(cat "$proxy_log")"
+  proxy_url="http://127.0.0.1:$port"
+}
+
 review() {
   [ $# -ge 2 ] || usage
   local backend="$1" skill="$2"; shift 2
@@ -112,6 +161,7 @@ review() {
   local allow auth="" env_args=()
   case "$backend" in
     claude)
+      [ "$runtime" = docker ] || die "without Docker (RB_RUNTIME=native) only the opencode backend is supported"
       allow=api.anthropic.com:443
       auth="${CLAUDE_AUTH:-}"
       if [ -z "$auth" ]; then
@@ -136,6 +186,8 @@ review() {
         export MODEL_URL MODEL_API_KEY="${MODEL_API_KEY:-unused}"
         export MODEL_CONTEXT="${MODEL_CONTEXT:-65536}" MODEL_OUTPUT="${MODEL_OUTPUT:-8192}"
         env_args=(-e MODEL_URL -e MODEL_API_KEY -e MODEL_CONTEXT -e MODEL_OUTPUT)
+      elif [ "$runtime" = native ]; then
+        allow=localhost:11434,localhost:8080
       else
         allow=host.docker.internal:11434,host.docker.internal:8080
       fi ;;
@@ -150,33 +202,49 @@ review() {
   local version
   version="$(cd "$root" && { git ls-files -co --exclude-standard skills docs
     printf 'evals/review-bench/%s\n' Dockerfile agent.sh report_to_findings.py client-config.mjs opencode.json
-  } | sort | xargs shasum | shasum | cut -c1-12)"
+  } | sort | xargs $sha | $sha | cut -c1-12)"
   local config="backend=$backend skill=$skill model=$model${auth:+ auth=$auth} version=$version reviewbench=$rb_commit"
   if [ -f "$dir/config.txt" ] && [ "$(cat "$dir/config.txt")" != "$config" ]; then
     die "run '$run' was made with: $(cat "$dir/config.txt") — pick another --run"
   fi
   echo "$config" > "$dir/config.txt"
 
-  setup_reviewbench
-  patch_try_agent
-  local image="rb-reviewer-$backend:local"
-  build_image "$backend" "$image"
-  start_proxy "$allow"
-  trap 'docker rm -f "$proxy" >/dev/null 2>&1 || true' EXIT
-
-  local manifest="$rb/corpus/test/test.json" failed=0 i key status
+  local manifest image="rb-reviewer-$backend:local" failed=0 i key status
+  if [ "$runtime" = native ]; then
+    setup_corpus
+    manifest="$corpus/corpus/test/test.json"
+    install_tools
+    start_native_proxy "$allow"
+    trap 'kill "$proxy_pid" 2>/dev/null || true; rm -f "$proxy_log"' EXIT
+  else
+    setup_reviewbench
+    patch_try_agent
+    build_image "$backend" "$image"
+    start_proxy "$allow"
+    trap 'docker rm -f "$proxy" >/dev/null 2>&1 || true' EXIT
+    manifest="$rb/corpus/test/test.json"
+  fi
   [ ${#prs[@]} -gt 0 ] || prs=($(seq 0 $(($(jq length "$manifest") - 1))))
   for i in "${prs[@]}"; do
     key="$(jq -r ".[$i] | (.nwo | sub(\"/\"; \"_\")) + \"_\" + (.pr_number|tostring) + \"-\" + .head[0:8]" "$manifest")"
     if [ -f "$dir/findings/$key.json" ]; then echo "== [$i] $key: done, skipped" >&2; continue; fi
     status=0
-    (cd "$dir" && RB_PROXY="http://$proxy:3128" TRY_AGENT_WORK="$home/work/$run" "$rb/scripts/try-agent.local.sh" "$image" --pr "$i" \
-      -e RB_CONFIG_SKILL="$skill" -e RB_CONFIG_MODEL="$model" ${env_args[@]+"${env_args[@]}"}) || status=$?
+    if [ "$runtime" = native ]; then
+      (cd "$dir" && RB_PROXY="$proxy_url" TRY_AGENT_WORK="$home/work/$run" RB_TOOLS_BIN="$tools/node_modules/.bin" \
+        RB_CONFIG_SKILL="$skill" RB_CONFIG_MODEL="$model" bash "$here/try-native.sh" --manifest "$manifest" --pr "$i") || status=$?
+    else
+      (cd "$dir" && RB_PROXY="http://$proxy:3128" TRY_AGENT_WORK="$home/work/$run" "$rb/scripts/try-agent.local.sh" "$image" --pr "$i" \
+        -e RB_CONFIG_SKILL="$skill" -e RB_CONFIG_MODEL="$model" ${env_args[@]+"${env_args[@]}"}) || status=$?
+    fi
     rm -rf "$dir/raw/$key"
     [ -d "$home/work/$run/out/$key" ] && cp -R "$home/work/$run/out/$key" "$dir/raw/$key"
     [ "$status" -eq 0 ] || failed=$((failed + 1))
   done
-  docker logs "$proxy" 2>&1 | sort | uniq -c > "$dir/egress.log" || true
+  if [ "$runtime" = native ]; then
+    sort "$proxy_log" | uniq -c > "$dir/egress.log" || true
+  else
+    docker logs "$proxy" 2>&1 | sort | uniq -c > "$dir/egress.log" || true
+  fi
 
   echo "run '$run': $failed failed; findings in $dir/findings" >&2
   [ "$failed" -eq 0 ] || die "the judge would drop failed PRs instead of counting misses; re-run to retry them"
