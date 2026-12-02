@@ -1,0 +1,5 @@
+# Scripts run on Linux and WSL: a checkout with Windows line endings breaks them ("bash\r").
+*.sh text eol=lf
+*.mjs text eol=lf
+*.py text eol=lf
+*.json text eol=lf
